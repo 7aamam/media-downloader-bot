@@ -56,15 +56,21 @@ async def api(method, payload=None, files=None, timeout=60):
         if isinstance(v, (dict, list)):
             v = json.dumps(v)
         data.add_field(k, str(v))
-    for field, path, filename in (files or []):
-        with open(path, "rb") as fh:
+    handles = []
+    try:
+        for field, path, filename in (files or []):
+            fh = open(path, "rb")
+            handles.append(fh)
             data.add_field(field, fh, filename=filename)
         async with ClientSession(timeout=ClientTimeout(total=timeout)) as s:
             async with s.post(f"{API}/{method}", data=data) as r:
                 return await r.json()
-    async with ClientSession(timeout=ClientTimeout(total=timeout)) as s:
-        async with s.post(f"{API}/{method}", data=data) as r:
-            return await r.json()
+    finally:
+        for fh in handles:
+            try:
+                fh.close()
+            except Exception:
+                pass
 
 
 async def send(chat_id, text, keyboard=None, reply_to=None):
@@ -259,7 +265,8 @@ async def handle_download(chat_id, user_id, pending_id, kind, message_id=None):
                             {"chat_id": chat_id, "caption": title, "supports_streaming": "true"},
                             files=[("video", path, os.path.basename(path))], timeout=600)
         if not res.get("ok"):
-            await send(chat_id, f"تليجرام رفض الملف: {res.get('description', 'unknown error')}")
+            log.warning("telegram refused upload: %s", str(res.get("description"))[:200])
+            await send(chat_id, "تليجرام رفض يرفع الملف ده. جرّب جودة أقل أو صوت بس.")
     except Exception as exc:
         reason = str(exc)
         log.warning("download failed for %s: %s", url, reason.split("\n")[0][:300])
@@ -276,8 +283,9 @@ async def handle_download(chat_id, user_id, pending_id, kind, message_id=None):
                            {"text": "📉 جودة أقل (480p)", "callback_data": f"dl:low:{pending_id}"},
                        ]])
         else:
-            short = reason.split("\n")[0][:300]
-            await send(chat_id, f"مش عارف أحمّل الرابط ده.\n{short}")
+            await send(chat_id,
+                       "مش عارف أحمّل الرابط ده دلوقتي. جرّب تاني، أو ابعت لينك تاني.\n"
+                       "لو بتتكرر مع نفس الموقع قولي وأنا أشوفه.")
     finally:
         BUSY.discard(user_id)
         shutil.rmtree(outdir, ignore_errors=True)
