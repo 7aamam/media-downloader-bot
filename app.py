@@ -38,6 +38,7 @@ STATE = {
     "updates": 0,
     "last_update_at": None,
     "last_from_admin": None,
+    "youtube_probe": None,
 }
 
 PENDING = {}          # short id -> url
@@ -134,7 +135,7 @@ def is_allowed(uid):
 
 
 # ---------------------------------------------------------------- downloads
-def _ydl_opts(kind, outdir):
+def _ydl_opts(kind, outdir, clients=None):
     import yt_dlp  # imported lazily so the web server can boot even if it is slow
 
     opts = {
@@ -147,6 +148,8 @@ def _ydl_opts(kind, outdir):
         "retries": 3,
         "socket_timeout": 30,
     }
+    if clients:
+        opts["extractor_args"] = {"youtube": {"player_client": clients}}
     try:
         import imageio_ffmpeg
         opts["ffmpeg_location"] = imageio_ffmpeg.get_ffmpeg_exe()
@@ -165,9 +168,31 @@ def _ydl_opts(kind, outdir):
     return opts
 
 
+BOT_CHECK = ("sign in to confirm", "not a bot", "confirm you", "bot check", "429", "too many requests")
+CLIENT_CHAINS = [[], ["android"], ["ios"], ["tv"], ["web_safari"], ["mweb"]]
+
+
 def _download(kind, url, outdir):
+    """Try the default clients, then a few alternates when YouTube asks for a sign-in."""
+    last = None
+    for clients in CLIENT_CHAINS:
+        try:
+            return _download_once(kind, url, outdir, clients or None)
+        except Exception as exc:
+            last = exc
+            msg = str(exc).lower()
+            if "youtube" not in msg and "youtu.be" not in url:
+                raise
+            if not any(tok in msg for tok in BOT_CHECK):
+                raise
+            log.warning("youtube bot-check with clients=%s, trying next", clients or "default")
+            continue
+    raise last
+
+
+def _download_once(kind, url, outdir, clients):
     import yt_dlp
-    opts = _ydl_opts(kind, outdir)
+    opts = _ydl_opts(kind, outdir, clients)
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=True)
         if info is None:
@@ -237,7 +262,13 @@ async def handle_download(chat_id, user_id, pending_id, kind, message_id=None):
             await send(chat_id, f"تليجرام رفض الملف: {res.get('description', 'unknown error')}")
     except Exception as exc:
         reason = str(exc)
-        if "larger than max" in reason.lower() or "filesize" in reason.lower():
+        log.warning("download failed for %s: %s", url, reason.split("\n")[0][:300])
+        low = reason.lower()
+        if any(tok in low for tok in BOT_CHECK) and ("youtube" in low or "youtu.be" in url):
+            await send(chat_id,
+                       "يوتيوب رافض التحميل من السيرفر (بيطلب تسجيل دخول/تأكيد إنك مش بوت).\n"
+                       "ده بيحصل مع سيرفرات مجانية. جرّب لينك من موقع تاني، أو قولي وأنا أدور على حل.")
+        elif "larger than max" in low or "filesize" in low:
             await send(chat_id,
                        f"الملف أكبر من {MAX_UPLOAD_MB} MB. جرّب نسخة أصغر:",
                        keyboard=[[
@@ -387,10 +418,27 @@ async def status(request):
         "heard_from_admin": STATE["last_from_admin"] is not None,
         "allowed_users": len(STATE["allowed"]),
         "max_upload_mb": MAX_UPLOAD_MB,
+        "youtube_probe": STATE["youtube_probe"],
     })
 
 
 SECRET_PATH = uuid.uuid4().hex
+
+
+def _probe_sync():
+    import yt_dlp
+    opts = {"quiet": True, "no_warnings": True, "skip_download": True, "socket_timeout": 20, "retries": 1}
+    with yt_dlp.YoutubeDL(opts) as y:
+        info = y.extract_info("https://www.youtube.com/watch?v=jNQXAC9IVRw", download=False)
+    return "ok:" + (info.get("title") or "")[:40]
+
+
+async def _probe():
+    try:
+        STATE["youtube_probe"] = await asyncio.to_thread(_probe_sync)
+    except Exception as exc:
+        STATE["youtube_probe"] = "fail:" + str(exc).split("\n")[0][:160]
+    log.info("youtube probe: %s", STATE["youtube_probe"])
 
 
 async def on_startup(app):
@@ -415,6 +463,7 @@ async def on_startup(app):
             res = await api("setWebhook", {"url": hook, "allowed_updates": ["message", "callback_query"]})
             STATE["webhook_ok"] = bool(res.get("ok"))
             STATE["webhook_error"] = None if res.get("ok") else res.get("description")
+    asyncio.create_task(_probe())
     await load_allow()
     await send(ADMIN_ID, "✅ البوت شغال. ابعتلي أي لينك.")
 
